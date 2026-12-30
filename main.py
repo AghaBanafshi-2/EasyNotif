@@ -56,7 +56,7 @@ def get_fernet() -> Fernet:
 
 
 def empty_state() -> dict[str, Any]:
-    return {"initialized": False, "last_message_id": 0, "last_update_id": 0, "users": []}
+    return {"initialized": False, "last_message_id": 0, "last_update_id": 0, "users": [], "debug_users": []}
 
 
 def load_state(fernet: Fernet) -> dict[str, Any]:
@@ -67,6 +67,7 @@ def load_state(fernet: Fernet) -> dict[str, Any]:
         base = empty_state()
         base.update(state)
         base["users"] = sorted({str(item) for item in base.get("users", [])})
+        base["debug_users"] = sorted({str(item) for item in base.get("debug_users", [])})
         return base
     except (InvalidToken, ValueError, json.JSONDecodeError) as exc:
         raise RuntimeError(
@@ -94,12 +95,48 @@ def send_bale_message(token: str, chat_id: str, message: str) -> None:
     bale_call(token, "sendMessage", {"chat_id": chat_id, "text": message})
 
 
+def debug_log(token: str, state: dict[str, Any], message: str) -> None:
+    """Send runtime diagnostics to users who privately enabled /devdebug."""
+    log.info("[DEVDEBUG] %s", message)
+    for chat_id in list(state.get("debug_users", [])):
+        try:
+            send_bale_message(token, str(chat_id), "🛠 EasyNotif DEBUG\n" + message[:3500])
+        except Exception:
+            log.exception("Could not deliver a debug update to a debug subscriber.")
+
+
+def test_channel_now(token: str, state: dict[str, Any], chat_id: str) -> None:
+    """Immediately inspect the latest public Telegram preview page."""
+    debug_log(token, state, "Manual /testdev requested; fetching current Telegram public preview.")
+    with get_session() as session:
+        posts = fetch_channel_page(session)
+    posts.sort(key=lambda item: item["id"], reverse=True)
+    tagged = [post for post in posts if has_target_tag(post.get("text", ""))]
+    latest = posts[0]
+    lines = [
+        "🧪 تست زنده کانال انجام شد.",
+        f"کانال: @{CHANNEL}",
+        f"آخرین پست دیده‌شده: {latest['id']}",
+        f"هشتگ در آخرین پست: {'✅ دارد' if has_target_tag(latest.get('text', '')) else '❌ ندارد'}",
+        f"پست‌های دارای {TAG} در صفحه فعلی: {len(tagged)}",
+    ]
+    if tagged:
+        lines += ["آخرین پست دارای هشتگ:", tagged[0]["url"]]
+    else:
+        lines.append("در پست‌های قابل مشاهده در صفحه فعلی، این هشتگ پیدا نشد.")
+    send_bale_message(token, chat_id, "\n".join(lines))
+    debug_log(token, state, f"/testdev completed: latest_post={latest['id']}, tagged_posts_in_page={len(tagged)}.")
+
+
 def poll_bale_users(token: str, state: dict[str, Any]) -> None:
     offset = int(state.get("last_update_id", 0)) + 1
     updates = bale_call(
         token, "getUpdates", {"offset": offset, "timeout": 0}
     ).get("result") or []
     users = set(state.get("users", []))
+    debug_users = set(state.get("debug_users", []))
+    if updates:
+        debug_log(token, state, f"Bale polling received {len(updates)} update(s).")
 
     for update in updates:
         update_id = int(update.get("update_id", 0))
@@ -122,12 +159,27 @@ def poll_bale_users(token: str, state: dict[str, Any]) -> None:
                     "از این به بعد اطلاعیه‌های جدید دارای هشتگ #عرضه_اولیه را دریافت می‌کنید.\n"
                     "برای لغو عضویت: /stop",
                 )
-                log.info("New Bale subscriber registered.")
+                debug_log(token, state, f"New subscriber registered: chat_id={chat_id}.")
         elif command == "/stop" and chat_id in users:
             users.remove(chat_id)
             send_bale_message(token, chat_id, "عضویت شما در EasyNotif لغو شد.")
+            debug_log(token, state, f"Subscriber unsubscribed: chat_id={chat_id}.")
+        elif command == "/devdebug":
+            if chat_id not in debug_users:
+                debug_users.add(chat_id)
+                send_bale_message(token, chat_id, "🛠 گزارش دیباگ فعال شد. از این به بعد رویدادهای اجرای ربات برایت ارسال می‌شود.")
+                log.info("A chat enabled private debug notifications.")
+            else:
+                send_bale_message(token, chat_id, "گزارش دیباگ برای این گفتگو از قبل فعال است.")
+        elif command == "/testdev":
+            try:
+                test_channel_now(token, state, chat_id)
+            except Exception as exc:
+                send_bale_message(token, chat_id, f"❌ تست کانال ناموفق بود: {str(exc)[:2500]}")
+                debug_log(token, state, f"/testdev failed: {type(exc).__name__}: {exc}")
 
     state["users"] = sorted(users)
+    state["debug_users"] = sorted(debug_users)
 
 
 def has_target_tag(body: str) -> bool:
@@ -246,16 +298,13 @@ def check_channel(token: str, state: dict[str, Any]) -> None:
             latest = fetch_channel_page(session)
             state["last_message_id"] = max(post["id"] for post in latest)
             state["initialized"] = True
-            log.info(
-                "First-run baseline saved at message ID %s; old posts will not be sent.",
-                state["last_message_id"],
-            )
+            debug_log(token, state, "First-run baseline saved at message ID " + str(state["last_message_id"]) + "; old posts will not be sent.")
             return
 
         last_id = int(state.get("last_message_id", 0))
         new_posts = fetch_new_posts(session, last_id)
         if not new_posts:
-            log.info("No new channel posts.")
+            debug_log(token, state, "Hourly Telegram check completed: no new posts.")
             return
 
         users = list(state.get("users", []))
@@ -263,13 +312,13 @@ def check_channel(token: str, state: dict[str, Any]) -> None:
             message_id = int(post["id"])
             body = post.get("text", "")
             if has_target_tag(body):
-                log.info("Matching post found: %s", message_id)
+                debug_log(token, state, "Matching post found: id=" + str(message_id) + ", url=" + post["url"] + ".")
                 if users:
                     deliver_post(token, users, post)
                 else:
-                    log.info("Matching post found, but there are no Bale subscribers.")
+                    debug_log(token, state, "Matching post found, but there are no Bale subscribers.")
             else:
-                log.info("New post %s has no target hashtag.", message_id)
+                debug_log(token, state, "New Telegram post id=" + str(message_id) + " checked; target hashtag absent.")
 
             state["last_message_id"] = message_id
 
@@ -286,6 +335,7 @@ def main() -> None:
     next_bale_poll = started_at
     next_channel_check = started_at
 
+    debug_log(token, state, f"Six-hour cycle started. Bale polling every {BALE_POLL_INTERVAL_SECONDS}s; Telegram check every {CHANNEL_CHECK_INTERVAL_SECONDS}s.")
     log.info(
         "EasyNotif active for %d minutes. Bale polling: every %d seconds; Telegram: every %d seconds.",
         RUN_DURATION_SECONDS // 60,
@@ -297,14 +347,23 @@ def main() -> None:
         now = time.monotonic()
 
         if now >= next_bale_poll:
-            poll_bale_users(token, state)
-            save_state(state, fernet)
+            try:
+                poll_bale_users(token, state)
+                save_state(state, fernet)
+            except Exception as exc:
+                log.exception("Bale polling failed.")
+                debug_log(token, state, f"Bale polling error: {type(exc).__name__}: {exc}")
             next_bale_poll = time.monotonic() + BALE_POLL_INTERVAL_SECONDS
 
         now = time.monotonic()
         if now >= next_channel_check and now < stop_at:
-            check_channel(token, state)
-            save_state(state, fernet)
+            try:
+                debug_log(token, state, "Scheduled hourly Telegram check started.")
+                check_channel(token, state)
+                save_state(state, fernet)
+            except Exception as exc:
+                log.exception("Telegram channel check failed.")
+                debug_log(token, state, f"Telegram check error: {type(exc).__name__}: {exc}")
             next_channel_check = time.monotonic() + CHANNEL_CHECK_INTERVAL_SECONDS
 
         now = time.monotonic()
@@ -312,6 +371,7 @@ def main() -> None:
         time.sleep(max(1.0, min(5.0, wake_at - now)))
 
     save_state(state, fernet)
+    debug_log(token, state, "Six-hour cycle finished; next scheduled Actions run will start a fresh cycle.")
     log.info(
         "Six-hour cycle finished. Subscribers: %d | Last channel message ID: %s",
         len(state["users"]),
