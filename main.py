@@ -319,7 +319,7 @@ async def poll_bale_users(
                 debug_users.remove(chat_id)
                 state["debug_users"] = sorted(debug_users)
             await send_bale_message(session, token, chat_id, "گزارش دیباگ برای این گفتگو غیرفعال شد.")
-        elif command == "/testdev":
+        elif command in {"/testdev", "/devtest"}:
             # Acknowledge first. The network check runs independently and cannot block polling.
             await send_bale_message(
                 session, token, chat_id,
