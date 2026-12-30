@@ -121,10 +121,20 @@ def test_channel_now(token: str, state: dict[str, Any], chat_id: str) -> None:
         f"پست‌های دارای {TAG} در صفحه فعلی: {len(tagged)}",
     ]
     if tagged:
-        lines += ["آخرین پست دارای هشتگ:", tagged[0]["url"]]
+        chosen = tagged[0]
+        full_text = (chosen.get("text") or "").strip() or "(متن قابل استخراجی در پیش‌نمایش عمومی وجود ندارد)"
+        lines += [
+            "",
+            "متن کامل پست دارای هشتگ:",
+            full_text,
+            "",
+            "لینک پست:",
+            chosen["url"],
+        ]
     else:
         lines.append("در پست‌های قابل مشاهده در صفحه فعلی، این هشتگ پیدا نشد.")
-    send_bale_message(token, chat_id, "\n".join(lines))
+    for part in split_message("\n".join(lines), limit=MAX_BALE_TEXT):
+        send_bale_message(token, chat_id, part)
     debug_log(token, state, f"/testdev completed: latest_post={latest['id']}, tagged_posts_in_page={len(tagged)}.")
 
 
