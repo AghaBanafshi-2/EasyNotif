@@ -1,52 +1,68 @@
 # EasyNotif
 
-EasyNotif monitors the public web preview of the Telegram channel
-[@mofidsecuritiesofficial](https://t.me/mofidsecuritiesofficial) using Python
-requests. New posts containing the exact hashtag `#عرضه_اولیه` are forwarded
-as text plus the original post link to users who have started the Bale bot.
+EasyNotif checks the public preview of the Telegram channel
+[@mofidsecuritiesofficial](https://t.me/mofidsecuritiesofficial) for new posts
+containing the exact hashtag `#عرضه_اولیه`, then sends the complete available
+post text and its original link to subscribed Bale users.
 
-## No Telegram account session required
+## How it works
 
-This branch uses the public channel preview at `https://t.me/s/<channel>`.
-It does not use Telethon and does not require a Telegram phone login,
-`api_id`, `api_hash`, or String Session.
+- Bale commands are polled independently so channel checks do not block bot replies.
+- The public Telegram channel is checked once per hour.
+- New matching posts are delivered to all users who have subscribed with `/start`.
+- Users can unsubscribe at any time with `/stop`.
+- The first run stores the latest visible post as a baseline and does not send old posts.
+- Subscriber IDs and the post cursor are stored in encrypted `state.enc`.
 
-## GitHub Actions secrets
+The project uses the public Telegram preview page. It does not require a Telegram
+phone login, `api_id`, `api_hash`, Telethon, or a String Session.
 
-Add only these two repository secrets:
+## GitHub Actions setup
+
+Add these repository secrets under **Settings → Secrets and variables → Actions**:
 
 | Secret | Value |
 | --- | --- |
-| `BALE_BOT_TOKEN` | Token of your Bale bot |
-| `STATE_ENCRYPTION_KEY` | Fernet key used to encrypt state |
+| `BALE_BOT_TOKEN` | Your Bale bot token |
+| `STATE_ENCRYPTION_KEY` | A Fernet-compatible encryption key |
 
-Generate a Fernet key locally:
+Generate a key with:
 
 ```bash
 python -m pip install cryptography
 python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
 ```
 
-## Run
+Keep both secrets private. Do not change the encryption key after the bot has
+created `state.enc`, or the existing state cannot be decrypted.
 
-1. Add both secrets under **Settings → Secrets and variables → Actions**.
-2. Open **Actions → EasyNotif notifier**.
-3. Run the workflow manually once.
-4. The first successful run records the newest channel post ID and sends no
-   historical posts.
-5. Users send `/start` to the Bale bot to subscribe. Send `/stop` to unsubscribe.
+## Run and test
 
-The workflow is scheduled every five minutes. GitHub may delay scheduled runs.
-Scheduled workflows run on the repository's default branch; merge this branch
-into the default branch to enable the schedule there.
+1. Add both secrets to the repository.
+2. Open **Actions → EasyNotif notifier** and run the workflow manually once.
+3. The first successful run saves the current latest post ID as the starting point.
+4. Open the Bale bot and send `/start` to subscribe.
 
-## Notes and limitations
+GitHub Actions is scheduled hourly on the repository's default branch. GitHub may
+delay scheduled workflow starts, so this is an hourly target rather than a
+guaranteed exact-time delivery service. Each run stays active for about 55 minutes
+to keep Bale command handling responsive between scheduled channel checks.
 
-- Only new posts containing the exact hashtag are sent.
-- Notifications contain post text and its original Telegram link, not media.
-- The public Telegram preview can change or become temporarily unavailable.
-  The workflow reports an error rather than trying to bypass access controls.
-- Subscriber IDs and cursors are stored in encrypted `state.enc`.
-- Keep the Fernet key private and do not change it after state has been saved.
-- A failed delivery leaves the post cursor unchanged. Retrying can therefore
-  duplicate a message already delivered to some subscribers.
+## Bale commands
+
+| Command | Action |
+| --- | --- |
+| `/start` | Subscribe to notifications |
+| `/stop` | Unsubscribe |
+| `/testdev` or `/devtest` | Check the currently visible channel preview immediately |
+| `/devdebug` | Enable diagnostic messages for the current chat |
+| `/stopdebug` | Disable diagnostic messages |
+
+## Limitations
+
+- Only newly discovered posts containing the exact hashtag are forwarded.
+- The bot sends available post text and the original link; it does not copy media.
+- The public Telegram preview may be unavailable or change its page structure.
+- If a notification delivery fails, the post cursor is not advanced. A retry may
+  therefore send a duplicate to users who received the earlier attempt.
+- GitHub Actions is not an always-on server and scheduled starts can be delayed.
