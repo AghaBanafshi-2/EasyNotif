@@ -24,9 +24,9 @@ TELEGRAM_PAGE = "https://t.me/s/{}"
 REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=20, connect=8)
 MAX_TELEGRAM_PAGES = 15
 MAX_BALE_TEXT = 3900
-RUN_DURATION_SECONDS = 355 * 60
+RUN_DURATION_SECONDS = 55 * 60
 BALE_POLL_INTERVAL_SECONDS = 3
-CHANNEL_CHECK_INTERVAL_SECONDS = 60
+CHANNEL_CHECK_INTERVAL_SECONDS = 60 * 60
 DEBUG_QUEUE_SIZE = 500
 
 logging.basicConfig(
@@ -348,11 +348,11 @@ async def run_test_task(
         try:
             await send_bale_message(
                 session, token, chat_id,
-                f"❌ تست کانال ناموفق بود: {type(exc).__name__}: {str(exc)[:1800]}",
+                "❌ در حال حاضر امکان انجام تست وجود ندارد. لطفاً کمی بعد دوباره تلاش کنید.",
             )
         except Exception:
             log.exception("Could not send /testdev failure message.")
-        queue_debug(debug_queue, state, f"/testdev failed: {type(exc).__name__}: {exc}")
+        queue_debug(debug_queue, state, "در اجرای تست مشکلی رخ داد؛ جزئیات در گزارش داخلی ثبت شد.")
 
 
 async def deliver_post(
@@ -400,7 +400,7 @@ async def check_channel(
     last_id = int(state.get("last_message_id", 0))
     new_posts = await fetch_new_posts(session, last_id)
     if not new_posts:
-        queue_debug(debug_queue, state, "Telegram check completed: no new posts.")
+        queue_debug(debug_queue, state, "بررسی انجام شد؛ اطلاعیهٔ جدیدی پیدا نشد.")
         return
 
     users = list(state.get("users", []))
@@ -449,14 +449,11 @@ async def main_async() -> None:
         channel_task: asyncio.Task | None = None
         queue_debug(
             debug_queue, state,
-            f"Async cycle started. Bale polling every {BALE_POLL_INTERVAL_SECONDS}s; "
-            f"Telegram check every {CHANNEL_CHECK_INTERVAL_SECONDS}s.",
+            f"ربات فعال شد و آمادهٔ پاسخ‌گویی است.",
         )
         log.info(
-            "Async EasyNotif active for %d minutes. Bale polling=%ds, Telegram check=%ds.",
+            "EasyNotif active for %d minutes; scheduled channel checks are hourly.",
             RUN_DURATION_SECONDS // 60,
-            BALE_POLL_INTERVAL_SECONDS,
-            CHANNEL_CHECK_INTERVAL_SECONDS,
         )
 
         try:
@@ -468,7 +465,7 @@ async def main_async() -> None:
                     save_state(state, fernet)
                 except Exception as exc:
                     log.exception("Bale polling failed.")
-                    queue_debug(debug_queue, state, f"Bale polling error: {type(exc).__name__}: {exc}")
+                    queue_debug(debug_queue, state, "دریافت پیام‌های جدید با مشکل روبه‌رو شد؛ تلاش دوباره انجام می‌شود.")
 
                 now = time.monotonic()
                 if now >= next_channel_check and now < stop_at and (
@@ -476,12 +473,12 @@ async def main_async() -> None:
                 ):
                     async def channel_job() -> None:
                         try:
-                            queue_debug(debug_queue, state, "Scheduled Telegram check started.")
+                            queue_debug(debug_queue, state, "بررسی زمان‌بندی‌شدهٔ اطلاعیه‌ها آغاز شد.")
                             await check_channel(session, token, state, debug_queue)
                             save_state(state, fernet)
                         except Exception as exc:
                             log.exception("Telegram channel check failed.")
-                            queue_debug(debug_queue, state, f"Telegram check error: {type(exc).__name__}: {exc}")
+                            queue_debug(debug_queue, state, "بررسی اطلاعیه‌های جدید با مشکل روبه‌رو شد؛ در نوبت بعد دوباره تلاش می‌شود.")
 
                     # Do not await a slow channel request in the Bale polling loop.
                     channel_task = asyncio.create_task(channel_job(), name="telegram-check")
