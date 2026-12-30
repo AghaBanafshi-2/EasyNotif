@@ -449,7 +449,7 @@ async def main_async() -> None:
         channel_task: asyncio.Task | None = None
         queue_debug(
             debug_queue, state,
-            f"ربات فعال شد و آمادهٔ پاسخ‌گویی است.",
+            "ربات فعال شد و آمادهٔ پاسخ‌گویی است.",
         )
         log.info(
             "EasyNotif active for %d minutes; scheduled channel checks are hourly.",
@@ -488,7 +488,7 @@ async def main_async() -> None:
                 await asyncio.sleep(max(0.1, BALE_POLL_INTERVAL_SECONDS - elapsed))
         finally:
             save_state(state, fernet)
-            queue_debug(debug_queue, state, "Async cycle finished.")
+            queue_debug(debug_queue, state, "اجرای فعلی ربات به پایان رسید.")
             await asyncio.sleep(0.2)
             debug_task.cancel()
             try:
