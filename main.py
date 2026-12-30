@@ -1,31 +1,45 @@
 # -*- coding: utf-8 -*-
-"""EasyNotif: forward only newly published IPO-tagged channel posts to Bale users."""
+"""EasyNotif 2: monitor a public Telegram channel page and notify Bale subscribers."""
 
-import asyncio
 import json
 import logging
 import os
 import re
+import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import requests
+from bs4 import BeautifulSoup
 from cryptography.fernet import Fernet, InvalidToken
-from telethon import TelegramClient
-from telethon.sessions import StringSession
 
 ROOT = Path(__file__).resolve().parent
 STATE_FILE = ROOT / "state.enc"
-CHANNEL = os.getenv("TELEGRAM_CHANNEL", "mofidsecuritiesofficial").lstrip("@")
+CHANNEL = os.getenv("TELEGRAM_CHANNEL", "mofidsecuritiesofficial").strip().lstrip("@")
 TAG = "#عرضه_اولیه"
 BALE_API = "https://tapi.bale.ai/bot{}/{}"
-REQUEST_TIMEOUT = 25
+TELEGRAM_PAGE = "https://t.me/s/{}"
+REQUEST_TIMEOUT = 30
+MAX_TELEGRAM_PAGES = 15
+MAX_BALE_TEXT = 3900
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO"),
     format="%(asctime)s | %(levelname)s | %(message)s",
 )
 log = logging.getLogger("EasyNotif")
+
+
+def get_session() -> requests.Session:
+    session = requests.Session()
+    # Ordinary HTTP negotiation headers; no attempt is made to bypass access controls.
+    session.headers.update({
+        "User-Agent": "EasyNotif/2.0 (public Telegram channel monitor)",
+        "Accept": "text/html,application/xhtml+xml",
+        "Accept-Language": "fa-IR,fa;q=0.9,en;q=0.7",
+    })
+    return session
 
 
 def get_fernet() -> Fernet:
@@ -39,23 +53,17 @@ def get_fernet() -> Fernet:
 
 
 def empty_state() -> dict[str, Any]:
-    return {
-        "initialized": False,
-        "last_message_id": 0,
-        "last_update_id": 0,
-        "users": [],
-    }
+    return {"initialized": False, "last_message_id": 0, "last_update_id": 0, "users": []}
 
 
 def load_state(fernet: Fernet) -> dict[str, Any]:
     if not STATE_FILE.exists():
         return empty_state()
     try:
-        raw = fernet.decrypt(STATE_FILE.read_bytes())
-        state = json.loads(raw.decode("utf-8"))
+        state = json.loads(fernet.decrypt(STATE_FILE.read_bytes()).decode("utf-8"))
         base = empty_state()
         base.update(state)
-        base["users"] = sorted({str(x) for x in base.get("users", [])})
+        base["users"] = sorted({str(item) for item in base.get("users", [])})
         return base
     except (InvalidToken, ValueError, json.JSONDecodeError) as exc:
         raise RuntimeError(
@@ -64,13 +72,14 @@ def load_state(fernet: Fernet) -> dict[str, Any]:
 
 
 def save_state(state: dict[str, Any], fernet: Fernet) -> None:
-    payload = json.dumps(state, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    STATE_FILE.write_bytes(fernet.encrypt(payload))
+    raw = json.dumps(state, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    STATE_FILE.write_bytes(fernet.encrypt(raw))
 
 
 def bale_call(token: str, method: str, payload: dict[str, Any]) -> dict[str, Any]:
-    url = BALE_API.format(token, method)
-    response = requests.post(url, json=payload, timeout=REQUEST_TIMEOUT)
+    response = requests.post(
+        BALE_API.format(token, method), json=payload, timeout=REQUEST_TIMEOUT
+    )
     response.raise_for_status()
     data = response.json()
     if not data.get("ok", False):
@@ -78,117 +87,188 @@ def bale_call(token: str, method: str, payload: dict[str, Any]) -> dict[str, Any
     return data
 
 
-def send_bale_message(token: str, chat_id: str, text: str) -> None:
-    bale_call(token, "sendMessage", {"chat_id": chat_id, "text": text})
+def send_bale_message(token: str, chat_id: str, message: str) -> None:
+    bale_call(token, "sendMessage", {"chat_id": chat_id, "text": message})
 
 
 def poll_bale_users(token: str, state: dict[str, Any]) -> None:
-    """Register /start users and allow /stop to unsubscribe."""
     offset = int(state.get("last_update_id", 0)) + 1
-    data = bale_call(token, "getUpdates", {"offset": offset, "timeout": 0})
-    updates = data.get("result") or []
+    updates = bale_call(
+        token, "getUpdates", {"offset": offset, "timeout": 0}
+    ).get("result") or []
     users = set(state.get("users", []))
 
     for update in updates:
         update_id = int(update.get("update_id", 0))
         state["last_update_id"] = max(int(state.get("last_update_id", 0)), update_id)
         message = update.get("message") or update.get("edited_message") or {}
-        chat = message.get("chat") or {}
-        chat_id = chat.get("id")
-        text = (message.get("text") or "").strip()
-        if chat_id is None or not text:
+        chat_id = (message.get("chat") or {}).get("id")
+        body = (message.get("text") or "").strip()
+        if chat_id is None or not body:
             continue
 
         chat_id = str(chat_id)
-        command = text.split()[0].split("@")[0].lower()
-
+        command = body.split()[0].split("@")[0].lower()
         if command == "/start":
-            is_new = chat_id not in users
-            users.add(chat_id)
-            if is_new:
+            if chat_id not in users:
+                users.add(chat_id)
                 send_bale_message(
                     token,
                     chat_id,
-                    "عضویت شما در EasyNotif فعال شد. از این به بعد فقط اطلاعیه‌های جدید دارای هشتگ #عرضه_اولیه برایتان ارسال می‌شوند.\nبرای لغو عضویت: /stop",
+                    "عضویت شما در EasyNotif فعال شد.\n"
+                    "از این به بعد اطلاعیه‌های جدید دارای هشتگ #عرضه_اولیه را دریافت می‌کنید.\n"
+                    "برای لغو عضویت: /stop",
                 )
                 log.info("New Bale subscriber registered.")
-        elif command == "/stop":
-            if chat_id in users:
-                users.remove(chat_id)
-                send_bale_message(token, chat_id, "عضویت شما در EasyNotif لغو شد.")
+        elif command == "/stop" and chat_id in users:
+            users.remove(chat_id)
+            send_bale_message(token, chat_id, "عضویت شما در EasyNotif لغو شد.")
 
     state["users"] = sorted(users)
 
 
-def has_target_tag(text: str) -> bool:
-    # Match the exact hashtag, while allowing punctuation around it.
-    return re.search(r"(?<!\w)#عرضه_اولیه(?!\w)", text or "") is not None
+def has_target_tag(body: str) -> bool:
+    return re.search(r"(?<!\w)#عرضه_اولیه(?!\w)", body or "") is not None
 
 
-async def check_channel(token: str, state: dict[str, Any]) -> None:
-    api_id = os.getenv("TELEGRAM_API_ID", "").strip()
-    api_hash = os.getenv("TELEGRAM_API_HASH", "").strip()
-    session = os.getenv("TELEGRAM_SESSION", "").strip()
-    if not api_id or not api_hash or not session:
+def parse_channel_posts(html: str) -> list[dict[str, Any]]:
+    soup = BeautifulSoup(html, "html.parser")
+    posts: list[dict[str, Any]] = []
+    nodes = soup.select(".tgme_widget_message[data-post]")
+
+    for node in nodes:
+        post_ref = node.get("data-post", "")
+        try:
+            message_id = int(post_ref.rsplit("/", 1)[1])
+        except (IndexError, ValueError):
+            continue
+
+        text_node = node.select_one(".tgme_widget_message_text")
+        body = text_node.get_text("\n", strip=True) if text_node else ""
+        permalink_node = node.select_one("a.tgme_widget_message_date")
+        link = (
+            permalink_node.get("href")
+            if permalink_node and permalink_node.get("href")
+            else f"https://t.me/{CHANNEL}/{message_id}"
+        )
+        posts.append({"id": message_id, "text": body, "url": link})
+
+    return posts
+
+
+def fetch_channel_page(session: requests.Session, before: int | None = None) -> list[dict[str, Any]]:
+    url = TELEGRAM_PAGE.format(quote(CHANNEL, safe=""))
+    params = {"before": before} if before is not None else None
+    response = session.get(url, params=params, timeout=REQUEST_TIMEOUT)
+    response.raise_for_status()
+    posts = parse_channel_posts(response.text)
+    if not posts:
         raise RuntimeError(
-            "Missing TELEGRAM_API_ID, TELEGRAM_API_HASH, or TELEGRAM_SESSION secret."
+            "No channel posts were found in the public preview. "
+            "The channel may be unavailable or Telegram may have changed its page."
+        )
+    return posts
+
+
+def fetch_new_posts(session: requests.Session, last_id: int) -> list[dict[str, Any]]:
+    """Fetch pages until the saved cursor is reached, so bursts are not silently skipped."""
+    page = fetch_channel_page(session)
+    collected = {post["id"]: post for post in page}
+    oldest_id = min(collected)
+
+    if oldest_id <= last_id:
+        return sorted(
+            (post for post in collected.values() if post["id"] > last_id),
+            key=lambda item: item["id"],
         )
 
-    client = TelegramClient(StringSession(session), int(api_id), api_hash)
-    await client.start()
-    try:
-        channel = await client.get_entity(CHANNEL)
+    for _ in range(MAX_TELEGRAM_PAGES - 1):
+        time.sleep(1.0)
+        older_page = fetch_channel_page(session, before=oldest_id)
+        next_oldest = min(post["id"] for post in older_page)
+        if next_oldest >= oldest_id:
+            raise RuntimeError("Telegram pagination did not move to older posts.")
+        collected.update({post["id"]: post for post in older_page})
+        oldest_id = next_oldest
+        if oldest_id <= last_id:
+            return sorted(
+                (post for post in collected.values() if post["id"] > last_id),
+                key=lambda item: item["id"],
+            )
 
-        # First run is a baseline only: save the newest ID and do NOT replay history.
+    raise RuntimeError(
+        "More than the configured Telegram page limit of new posts are waiting. "
+        "Cursor was not advanced; increase MAX_TELEGRAM_PAGES and rerun."
+    )
+
+
+def split_message(message: str, limit: int = MAX_BALE_TEXT) -> list[str]:
+    chunks: list[str] = []
+    remaining = message.strip()
+    while len(remaining) > limit:
+        cut = remaining.rfind("\n", 0, limit)
+        if cut < limit // 2:
+            cut = limit
+        chunks.append(remaining[:cut])
+        remaining = remaining[cut:].lstrip()
+    if remaining:
+        chunks.append(remaining)
+    return chunks or [""]
+
+
+def deliver_post(token: str, users: list[str], post: dict[str, Any]) -> None:
+    body = (post.get("text") or "").strip()
+    outgoing = (
+        "🔔 اطلاعیه عرضه اولیه جدید\n\n"
+        f"{body}\n\n"
+        f"مشاهده پست اصلی: {post['url']}"
+    )
+    failures = []
+    for chat_id in users:
+        try:
+            for chunk in split_message(outgoing):
+                send_bale_message(token, chat_id, chunk)
+        except Exception as exc:
+            failures.append((chat_id, str(exc)))
+            log.exception("Delivery failed for one Bale subscriber.")
+    if failures:
+        raise RuntimeError(
+            f"Delivery failed for {len(failures)} subscriber(s); cursor was not advanced."
+        )
+
+
+def check_channel(token: str, state: dict[str, Any]) -> None:
+    with get_session() as session:
         if not state.get("initialized"):
-            latest = await client.get_messages(channel, limit=1)
-            state["last_message_id"] = int(latest[0].id) if latest else 0
+            latest = fetch_channel_page(session)
+            state["last_message_id"] = max(post["id"] for post in latest)
             state["initialized"] = True
             log.info(
-                "First run baseline saved at message ID %s; old posts will not be sent.",
+                "First-run baseline saved at message ID %s; old posts will not be sent.",
                 state["last_message_id"],
             )
             return
 
         last_id = int(state.get("last_message_id", 0))
-        new_messages = []
-        async for msg in client.iter_messages(channel, min_id=last_id, reverse=True):
-            if int(msg.id) > last_id:
-                new_messages.append(msg)
-
-        if not new_messages:
+        new_posts = fetch_new_posts(session, last_id)
+        if not new_posts:
             log.info("No new channel posts.")
             return
 
         users = list(state.get("users", []))
-        for msg in new_messages:
-            msg_id = int(msg.id)
-            body = (msg.message or "").strip()
-
+        for post in new_posts:
+            message_id = int(post["id"])
+            body = post.get("text", "")
             if has_target_tag(body):
-                source_link = f"https://t.me/{CHANNEL}/{msg_id}"
-                outgoing = (
-                    "🔔 اطلاعیه عرضه اولیه جدید\n\n"
-                    f"{body}\n\n"
-                    f"مشاهده پست اصلی: {source_link}"
-                )
-                log.info("Matching post found: %s", msg_id)
-                for chat_id in users:
-                    try:
-                        send_bale_message(token, chat_id, outgoing)
-                    except requests.HTTPError as exc:
-                        # A user may have blocked the bot; continue notifying others.
-                        log.warning("Could not send to one subscriber: %s", exc)
-                    except Exception:
-                        log.exception("Unexpected delivery error for one subscriber.")
+                log.info("Matching post found: %s", message_id)
+                if users:
+                    deliver_post(token, users, post)
+                else:
+                    log.info("Matching post found, but there are no Bale subscribers.")
             else:
-                log.info("New post %s has no target hashtag.", msg_id)
+                log.info("New post %s has no target hashtag.", message_id)
 
-            # Advance for every new post, not only matching posts, preventing rescans.
-            state["last_message_id"] = msg_id
-
-    finally:
-        await client.disconnect()
+            state["last_message_id"] = message_id
 
 
 def main() -> None:
@@ -198,11 +278,8 @@ def main() -> None:
 
     fernet = get_fernet()
     state = load_state(fernet)
-
-    # Poll /start and /stop first so new subscribers are ready for this run.
     poll_bale_users(token, state)
-    asyncio.run(check_channel(token, state))
-
+    check_channel(token, state)
     save_state(state, fernet)
     log.info(
         "Run complete. Subscribers: %d | Last channel message ID: %s",
