@@ -23,6 +23,9 @@ TELEGRAM_PAGE = "https://t.me/s/{}"
 REQUEST_TIMEOUT = 30
 MAX_TELEGRAM_PAGES = 15
 MAX_BALE_TEXT = 3900
+RUN_DURATION_SECONDS = 355 * 60
+BALE_POLL_INTERVAL_SECONDS = 30
+CHANNEL_CHECK_INTERVAL_SECONDS = 60 * 60
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO"),
@@ -278,11 +281,39 @@ def main() -> None:
 
     fernet = get_fernet()
     state = load_state(fernet)
-    poll_bale_users(token, state)
-    check_channel(token, state)
+    started_at = time.monotonic()
+    stop_at = started_at + RUN_DURATION_SECONDS
+    next_bale_poll = started_at
+    next_channel_check = started_at
+
+    log.info(
+        "EasyNotif active for %d minutes. Bale polling: every %d seconds; Telegram: every %d seconds.",
+        RUN_DURATION_SECONDS // 60,
+        BALE_POLL_INTERVAL_SECONDS,
+        CHANNEL_CHECK_INTERVAL_SECONDS,
+    )
+
+    while time.monotonic() < stop_at:
+        now = time.monotonic()
+
+        if now >= next_bale_poll:
+            poll_bale_users(token, state)
+            save_state(state, fernet)
+            next_bale_poll = time.monotonic() + BALE_POLL_INTERVAL_SECONDS
+
+        now = time.monotonic()
+        if now >= next_channel_check and now < stop_at:
+            check_channel(token, state)
+            save_state(state, fernet)
+            next_channel_check = time.monotonic() + CHANNEL_CHECK_INTERVAL_SECONDS
+
+        now = time.monotonic()
+        wake_at = min(next_bale_poll, next_channel_check, stop_at)
+        time.sleep(max(1.0, min(5.0, wake_at - now)))
+
     save_state(state, fernet)
     log.info(
-        "Run complete. Subscribers: %d | Last channel message ID: %s",
+        "Six-hour cycle finished. Subscribers: %d | Last channel message ID: %s",
         len(state["users"]),
         state["last_message_id"],
     )
