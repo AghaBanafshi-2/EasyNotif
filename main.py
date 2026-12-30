@@ -446,6 +446,7 @@ async def main_async() -> None:
         started_at = time.monotonic()
         stop_at = started_at + RUN_DURATION_SECONDS
         next_channel_check = started_at
+        channel_task: asyncio.Task | None = None
         queue_debug(
             debug_queue, state,
             f"Async cycle started. Bale polling every {BALE_POLL_INTERVAL_SECONDS}s; "
@@ -470,7 +471,9 @@ async def main_async() -> None:
                     queue_debug(debug_queue, state, f"Bale polling error: {type(exc).__name__}: {exc}")
 
                 now = time.monotonic()
-                if now >= next_channel_check and now < stop_at:
+                if now >= next_channel_check and now < stop_at and (
+                    channel_task is None or channel_task.done()
+                ):
                     async def channel_job() -> None:
                         try:
                             queue_debug(debug_queue, state, "Scheduled Telegram check started.")
@@ -481,7 +484,7 @@ async def main_async() -> None:
                             queue_debug(debug_queue, state, f"Telegram check error: {type(exc).__name__}: {exc}")
 
                     # Do not await a slow channel request in the Bale polling loop.
-                    asyncio.create_task(channel_job(), name="telegram-check")
+                    channel_task = asyncio.create_task(channel_job(), name="telegram-check")
                     next_channel_check = now + CHANNEL_CHECK_INTERVAL_SECONDS
 
                 elapsed = time.monotonic() - cycle_started
